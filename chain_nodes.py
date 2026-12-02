@@ -18931,13 +18931,16 @@ def _trim_source_audio_frames(audio, trim_frames, delivered_frames):
         raise ValueError("Source-audio trim and delivered frames must be non-negative.")
     start_sample = int(round(trim_frames * sample_rate / float(FPS)))
     sample_count = int(round(delivered_frames * sample_rate / float(FPS)))
-    end_sample = start_sample + sample_count
-    if end_sample > int(waveform.shape[-1]):
+    available_samples = int(waveform.shape[-1])
+    if start_sample > available_samples:
         raise ValueError(
-            "Source audio after trim needs samples %d:%d, but the slice "
-            "contains only %d samples. Check source_audio_slice and scene "
-            "raw/delivered frame timing." %
-            (start_sample, end_sample, int(waveform.shape[-1])))
+            "Source audio trim starts at sample %d, beyond the slice's "
+            "%d samples. Check source_audio_slice and scene timing." %
+            (start_sample, available_samples))
+    # Audio-reference grid alignment may intentionally cap the source slice
+    # a few milliseconds below its nominal frame duration. Preserve those
+    # valid samples rather than failing or fabricating/padding source audio.
+    end_sample = min(start_sample + sample_count, available_samples)
     result = dict(audio)
     result["waveform"] = waveform[..., start_sample:end_sample].contiguous()
     result["sample_rate"] = int(sample_rate)

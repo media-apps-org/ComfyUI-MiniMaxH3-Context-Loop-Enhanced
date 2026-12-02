@@ -163,6 +163,10 @@ def main():
         trim_frames=12, delivered_frames=24)
     assert source_after_trim["waveform"].shape[-1] == 24000
     assert torch.equal(source_after_trim["waveform"], source_wave[..., 12000:36000])
+    capped_source = chain._trim_source_audio_frames(
+        {"waveform": source_wave[..., :35900], "sample_rate": 24000},
+        trim_frames=12, delivered_frames=24)
+    assert capped_source["waveform"].shape[-1] == 23900
     assert chain._trim_source_audio_frames(None, 12, 24) is None
 
     print("H3 audio rounding and source-audio frame trim are exact")
