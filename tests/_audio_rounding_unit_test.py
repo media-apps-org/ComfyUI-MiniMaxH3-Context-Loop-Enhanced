@@ -157,7 +157,15 @@ def main():
         chain._load_checkpoint_audio = original_audio_load
         chain._prelude_audio = original_prelude_audio
 
-    print("H3 audio rounding: cumulative scene and prelude boundaries are exact")
+    source_wave = torch.arange(48000, dtype=torch.float32).reshape(1, 1, -1)
+    source_after_trim = chain._trim_source_audio_frames(
+        {"waveform": source_wave, "sample_rate": 24000},
+        trim_frames=12, delivered_frames=24)
+    assert source_after_trim["waveform"].shape[-1] == 24000
+    assert torch.equal(source_after_trim["waveform"], source_wave[..., 12000:36000])
+    assert chain._trim_source_audio_frames(None, 12, 24) is None
+
+    print("H3 audio rounding and source-audio frame trim are exact")
 
 
 if __name__ == "__main__":

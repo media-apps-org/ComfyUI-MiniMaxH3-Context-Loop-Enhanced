@@ -14508,14 +14508,17 @@ class MiniMaxH3CurrentTaggedReferenceScene:
             },
         }
 
-    RETURN_TYPES = (STATE_TYPE, "CONDITIONING", "LATENT", SCENE_DATA_TYPE)
-    RETURN_NAMES = ("state", "positive", "latent", "scene_data")
+    RETURN_TYPES = (STATE_TYPE, "CONDITIONING", "LATENT", SCENE_DATA_TYPE, "AUDIO")
+    RETURN_NAMES = ("state", "positive", "latent", "scene_data", "source_audio_slice")
     OUTPUT_TOOLTIPS = (
         "Current Shot state with resolved source-audio dependencies.",
         "Scene conditioning from native Ref2VA or the external RefMod base.",
         "Matching empty H3 AV latent.",
         "Typed scene metadata. Use Scene Data Extract only for the values "
         "your workflow actually needs.",
+        "Original Source Timeline audio slice for this scene. Pass it to "
+        "Apply Scene Context's source_audio input to crop it to the delivered "
+        "video interval.",
     )
     FUNCTION = "expand"
     CATEGORY = "conditioning/minimax/context_loop/references/prompt_driven"
@@ -14575,7 +14578,8 @@ class MiniMaxH3CurrentTaggedReferenceScene:
 
         return {
             "result": (
-                current.out(0), tagged.out(0), tagged.out(1), pack.out(0)),
+                current.out(0), tagged.out(0), tagged.out(1), pack.out(0),
+                current.out(12)),
             "expand": graph.finalize(),
         }
 
@@ -18915,6 +18919,31 @@ class MiniMaxH3PatchPriority:
         return (conditioning, status)
 
 
+def _trim_source_audio_frames(audio, trim_frames, delivered_frames):
+    """Crop source audio to the same delivered frame interval as video."""
+    if audio is None:
+        return None
+    waveform, sample_rate = _audio_waveform_3d(
+        audio, "H3 source audio after context trim")
+    trim_frames = int(trim_frames)
+    delivered_frames = int(delivered_frames)
+    if trim_frames < 0 or delivered_frames < 0:
+        raise ValueError("Source-audio trim and delivered frames must be non-negative.")
+    start_sample = int(round(trim_frames * sample_rate / float(FPS)))
+    sample_count = int(round(delivered_frames * sample_rate / float(FPS)))
+    end_sample = start_sample + sample_count
+    if end_sample > int(waveform.shape[-1]):
+        raise ValueError(
+            "Source audio after trim needs samples %d:%d, but the slice "
+            "contains only %d samples. Check source_audio_slice and scene "
+            "raw/delivered frame timing." %
+            (start_sample, end_sample, int(waveform.shape[-1])))
+    result = dict(audio)
+    result["waveform"] = waveform[..., start_sample:end_sample].contiguous()
+    result["sample_rate"] = int(sample_rate)
+    return result
+
+
 class MiniMaxH3ChainContext:
     @classmethod
     def INPUT_TYPES(cls):
@@ -18963,6 +18992,10 @@ class MiniMaxH3ChainContext:
                                "next-sigma schedule. This also selects the "
                                "external per-model patch route when Chain "
                                "Context's MODEL input is disconnected."}),
+                "source_audio": ("AUDIO", {
+                    "tooltip": "Original source_audio_slice from Tagged Ref2VA. "
+                               "It is cropped using this node's trim_frames "
+                               "and delivered scene length without VAE decoding."}),
                 "lip_sync_voice": ("AUDIO", {
                     "tooltip": "Optional isolated vocal stem from MiniMax H3 "
                                "Lip-Sync Options. Connect that node's voice "
@@ -18972,9 +19005,9 @@ class MiniMaxH3ChainContext:
             }
         }
 
-    RETURN_TYPES = ("CONDITIONING", "INT", "BOOLEAN", "LATENT", "MODEL")
+    RETURN_TYPES = ("CONDITIONING", "INT", "BOOLEAN", "LATENT", "MODEL", "AUDIO")
     RETURN_NAMES = ("conditioning", "trim_frames", "is_continuation",
-                    "latent", "model")
+                    "latent", "model", "source_audio_after_trim")
     OUTPUT_TOOLTIPS = (
         "Conditioning ready for the H3 guider/sampler: scene 1 passes through "
         "unless Existing Video Context seeds it; later scenes use their "
@@ -18993,6 +19026,8 @@ class MiniMaxH3ChainContext:
         "the optional input MODEL passes through unchanged. This is None on "
         "the external sigma-split route, where each raw model instead passes "
         "through its own Drift-Control Model Patch.",
+        "Original source waveform cropped by the resolved leading trim and "
+        "delivered frame count. None when no source slice is connected.",
     )
     FUNCTION = "apply"
     CATEGORY = "conditioning/minimax/context_loop"
@@ -19008,7 +19043,7 @@ class MiniMaxH3ChainContext:
 
     def apply(self, state, conditioning, vae, latent, audio_vae=None,
               model=None, drift_sigmas=None,
-              lip_sync_voice=None):
+              lip_sync_voice=None, source_audio=None):
         index = int(state["index"])
         plan = state["plan"]
         cfg = _scene_compatibility(plan, index)
@@ -19032,6 +19067,9 @@ class MiniMaxH3ChainContext:
         context_spatial_proxy = _shot_context_spatial_proxy(shot)
         external_first = index == 1 and bool(state.get("external_context"))
         source_audio_locked = _audio_policy_locks_source_audio(cfg, shot)
+        source_audio_for_output = (
+            source_audio if source_audio is not None else
+            state.get("current_source_audio_target"))
         target_latent = latent
         if source_audio_locked:
             from .masked_context import apply_locked_source_audio_target
@@ -19125,6 +19163,9 @@ class MiniMaxH3ChainContext:
                 False,
                 target_latent,
                 model,
+                _trim_source_audio_frames(
+                    source_audio_for_output, 0,
+                    int(shot["delivered_frames"])),
             )
         visual_state = (
             _selected_context_state(state, vae=vae)
@@ -19215,7 +19256,10 @@ class MiniMaxH3ChainContext:
                         "one MODEL to Chain Context, or connect drift_sigmas "
                         "and patch every switched MODEL branch inline."
                     )
-            return (out_conditioning, trim, True, out_latent, out_model)
+            return (out_conditioning, trim, True, out_latent, out_model,
+                    _trim_source_audio_frames(
+                        source_audio_for_output, trim,
+                        int(shot["delivered_frames"])))
         previous_latent = (visual_state.get("previous_latent")
                            if generated_audio_context else None)
         video_context_latent = (
@@ -19285,7 +19329,10 @@ class MiniMaxH3ChainContext:
             context_audio=previous_audio,
             video_context_latent=video_context_latent,
         )
-        return (out, trim, True, target_latent, model)
+        return (out, trim, True, target_latent, model,
+                _trim_source_audio_frames(
+                    source_audio_for_output, trim,
+                    int(shot["delivered_frames"])))
 
 
 class MiniMaxH3DriftControlModelPatch:
